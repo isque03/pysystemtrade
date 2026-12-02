@@ -12,10 +12,11 @@ import re
 import sys
 
 # Path to the interactive_update_roll_status script inside the container
-SCRIPT_PATH = "/pysystemtrade/sysproduction/linux/scripts/interactive_update_roll_status"
+SCRIPT_PATH = (
+    "/pysystemtrade/sysproduction/linux/scripts/interactive_update_roll_status"
+)
 
-# Combined command: source the script then exit the bash session so EOF is emitted
-BASH_COMMAND = f". {SCRIPT_PATH}; exit"
+BASH_COMMAND = f'. "{SCRIPT_PATH}"'
 
 
 def main() -> int:
@@ -25,19 +26,17 @@ def main() -> int:
 
     # Patterns for the various prompts we expect
     mode_prompt = r"Your choice\?.*<RETURN for Manually input instrument codes.*>"
-    days_ahead_prompt = r"How many days ahead should I look for expiries\? <RETURN for default.*>"
+    days_ahead_prompt = (
+        r"How many days ahead should I look for expiries\? <RETURN for default.*>"
+    )
     params_prompt = r"Use default parameters\?.*"
     continue_prompt = r"Press return to continue"
 
     menu_prompt = re.compile(
         r"Have to input roll state[\s\S]*?Your choice\?.*", re.IGNORECASE
     )
-    bare_prompt = re.compile(
-        r"Your choice\? <RETURN for No_Roll>", re.IGNORECASE
-    )
-    confirm_change_prompt = re.compile(
-        r"are you sure y/n.*<RETURN>", re.IGNORECASE
-    )
+    bare_prompt = re.compile(r"Your choice\? <RETURN for No_Roll>", re.IGNORECASE)
+    confirm_change_prompt = re.compile(r"are you sure y/n.*<RETURN>", re.IGNORECASE)
     forward_fill_prompt = re.compile(
         r"Do you want to try forward filling prices first.*\[y/n\]",
         re.IGNORECASE,
@@ -110,9 +109,9 @@ def main() -> int:
                 child.sendline("y")
 
             elif idx == 3:
-                # Forward fill prompt – say 'y' to try to fix missing prices
-                print("→ Forward-fill prompt – answering 'y'")
-                child.sendline("y")
+                # Keep missing splice prices visible for manual recovery.
+                print("Declining automatic forward fill")
+                child.sendline("n")
 
             elif idx == 4:
                 # EOF – we're done
@@ -123,12 +122,15 @@ def main() -> int:
         print("ERROR: Timed out while waiting for interactive_update_roll_status")
         return 1
     except pexpect.EOF:
-        print("→ interactive_update_roll_status exited (EOF reached)")
-        return 0
+        print("ERROR: interactive_update_roll_status exited before the roll loop")
+        return 1
+    finally:
+        child.close()
 
-    return 0
+    if child.exitstatus is not None:
+        return child.exitstatus
+    return 128 + child.signalstatus if child.signalstatus else 1
 
 
 if __name__ == "__main__":
     raise SystemExit(main())
-

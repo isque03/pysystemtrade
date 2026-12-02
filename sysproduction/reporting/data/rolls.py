@@ -1,4 +1,8 @@
 from copy import copy
+from datetime import datetime, timezone
+import re
+
+from pymongo import UpdateOne
 
 import numpy as np
 import pandas as pd
@@ -21,6 +25,60 @@ from sysproduction.data.contracts import dataContracts
 from sysproduction.data.positions import diagPositions
 from sysproduction.data.prices import diagPrices, updatePrices
 from sysproduction.data.volumes import diagVolumes
+
+
+def publish_roll_failures(
+    data: dataBlob, job: str, checked: list[str], failures: dict[str, str]
+) -> None:
+    issues = data.mongo_db.db["auto_roll_issues"]
+    field = f"job_failures.{job}"
+    now = datetime.now(timezone.utc).isoformat()
+    if failures:
+        issues.bulk_write(
+            [
+                UpdateOne(
+                    {"instrument_code": instrument},
+                    {
+                        "$set": {
+                            field: {
+                                "reason": re.sub(
+                                    r"mongodb(?:\+srv)?://[^\s]+",
+                                    "[MongoDB URI]",
+                                    reason,
+                                )[:500],
+                                "failed_at": now,
+                            }
+                        }
+                    },
+                    upsert=True,
+                )
+                for instrument, reason in failures.items()
+            ],
+            ordered=False,
+        )
+    cleared = issues.update_many(
+        {
+            "instrument_code": {"$in": sorted(set(checked) - failures.keys())},
+            field: {"$exists": True},
+        },
+        {"$unset": {field: ""}},
+    )
+    if cleared.modified_count:
+        issues.delete_many({"status": {"$exists": False}, "job_failures": {}})
+
+
+def validate_forward_contract(contracts: dataContracts, instrument_code: str) -> None:
+    priced = contracts.get_priced_contract_id(instrument_code)
+    forward = contracts.get_forward_contract_id(instrument_code)
+    roll_date = contracts.get_contract_date_object_with_roll_parameters(
+        instrument_code, priced
+    )
+    expected = roll_date.next_held_contract().contract_date.date_str
+    if str(forward)[:6] != expected[:6] or str(forward) <= str(priced):
+        raise RuntimeError(
+            f"{instrument_code}: PRICE {priced} has FORWARD {forward}, "
+            f"expected contract month {expected[:6]}"
+        )
 
 
 def get_roll_data_for_instrument(instrument_code, data):
@@ -188,17 +246,26 @@ class rollingAdjustedAndMultiplePrices(object):
         return new_adjusted_prices
 
     def write_new_rolled_data(self):
-        # Apparently good let's try and write rolled data
+        multiple = self.updated_multiple_prices
+        adjusted = self.new_adjusted_prices
+        _ = self.current_adjusted_prices
         price_updater = updatePrices(self.data)
-        price_updater.add_multiple_prices(
-            self.instrument_code, self.updated_multiple_prices, ignore_duplication=True
-        )
-        price_updater.add_adjusted_prices(
-            self.instrument_code, self.new_adjusted_prices, ignore_duplication=True
-        )
+        try:
+            price_updater.add_multiple_prices(
+                self.instrument_code, multiple, ignore_duplication=True
+            )
+            price_updater.add_adjusted_prices(
+                self.instrument_code, adjusted, ignore_duplication=True
+            )
+        except Exception:
+            if self.rollback() is failure:
+                self.data.log.critical(
+                    f"{self.instrument_code}: roll rollback failed; rebuild prices"
+                )
+            raise
 
     def rollback(self):
-        rollback_adjustment(
+        return rollback_adjustment(
             self.data,
             self.instrument_code,
             self.current_adjusted_prices,
@@ -511,18 +578,14 @@ def rollback_adjustment(
 ):
     price_updater = updatePrices(data)
 
-    try:
-        price_updater.add_adjusted_prices(
-            instrument_code, current_adjusted_prices, ignore_duplication=True
-        )
-        price_updater.add_multiple_prices(
-            instrument_code, current_multiple_prices, ignore_duplication=True
-        )
-    except Exception as e:
-        data.log.warning(
-            "***** ROLLBACK FAILED! %s!You may need to rebuild your data! Check before trading!! *****"
-            % e
-        )
-        return failure
-
-    return success
+    outcome = success
+    for label, write, original in (
+        ("adjusted prices", price_updater.add_adjusted_prices, current_adjusted_prices),
+        ("multiple prices", price_updater.add_multiple_prices, current_multiple_prices),
+    ):
+        try:
+            write(instrument_code, original, ignore_duplication=True)
+        except Exception as error:
+            data.log.warning(f"{instrument_code}: rollback of {label} failed: {error}")
+            outcome = failure
+    return outcome

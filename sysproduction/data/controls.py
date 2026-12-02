@@ -460,15 +460,22 @@ class updateOverrides(productionDataLayerGeneric):
     def delete_all_overrides_in_db(self, are_you_sure=False):
         self.db_override_data.delete_all_overrides(are_you_sure)
 
-    def add_temporary_reduce_only_for_instrument(self, instrument_code):
-        try:
-            self.add_temporary_override_to_instrument(
-                instrument_code, REDUCE_ONLY_OVERRIDE
-            )
-        except:
-            msg = "Couldn't add reduce only temporarily for instrument as already has temporary override on"
-            self.log.error(msg)
-            raise Exception(msg)
+    def add_temporary_reduce_only_for_instrument(self, instrument_code: str):
+        stored = self.db_temporary_override_data
+        current = self.db_override_data.get_override_for_instrument(instrument_code)
+        if stored.does_instrument_have_override_stored(instrument_code):
+            original = stored.get_stored_override_for_instrument(instrument_code)
+            temporary = original * REDUCE_ONLY_OVERRIDE
+            if current == temporary:
+                return
+            if current != original and current != REDUCE_ONLY_OVERRIDE:
+                raise RuntimeError(f"{instrument_code}: conflicting temporary override")
+            self.update_override_for_instrument(instrument_code, temporary)
+            return
+
+        self.add_temporary_override_to_instrument(
+            instrument_code, current * REDUCE_ONLY_OVERRIDE
+        )
 
     def add_temporary_override_to_instrument(
         self, instrument_code: str, temporary_override: Override
@@ -489,6 +496,11 @@ class updateOverrides(productionDataLayerGeneric):
         )
 
     def remove_temporary_override_for_instrument(self, instrument_code: str):
+        if not self.db_temporary_override_data.does_instrument_have_override_stored(
+            instrument_code
+        ):
+            return
+
         stored_override = (
             self.db_temporary_override_data.get_stored_override_for_instrument(
                 instrument_code
@@ -497,9 +509,13 @@ class updateOverrides(productionDataLayerGeneric):
         temporary_override = self.db_override_data.get_override_for_instrument(
             instrument_code
         )
-        self.db_override_data.update_override_for_instrument(
-            instrument_code, stored_override
-        )
+        if temporary_override in (
+            stored_override * REDUCE_ONLY_OVERRIDE,
+            REDUCE_ONLY_OVERRIDE,
+        ):
+            self.update_override_for_instrument(instrument_code, stored_override)
+        elif temporary_override != stored_override:
+            raise RuntimeError(f"{instrument_code}: conflicting temporary override")
         self.db_temporary_override_data.clear_stored_override_for_instrument(
             instrument_code
         )

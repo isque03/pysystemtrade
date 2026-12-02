@@ -46,6 +46,8 @@ from sysproduction.data.prices import diagPrices, get_valid_instrument_code_from
 from sysproduction.reporting.data.rolls import (
     rollingAdjustedAndMultiplePrices,
     relative_volume_in_forward_contract_versus_price,
+    validate_forward_contract,
+    publish_roll_failures,
 )
 
 
@@ -190,27 +192,65 @@ def update_roll_status_auto_cycle_manual_confirm(api: reportingApi, data: dataBl
 
 def update_roll_status_full_auto(api: reportingApi, data: dataBlob):
     days_ahead = get_days_ahead_to_consider_when_auto_cycling()
-    instrument_list = get_list_of_instruments_to_auto_cycle(
-        api.data, days_ahead=days_ahead
-    )
     auto_parameters = get_auto_roll_parameters(data)
-
-    for instrument_code in instrument_list:
-        roll_data = setup_roll_data_with_state_reporting(api.data, instrument_code)
-        roll_state_required = auto_selected_roll_state_instrument(
-            api=api, roll_data=roll_data, auto_parameters=auto_parameters
-        )
-
-        if roll_state_required is no_change_required:
-            warn_not_rolling(instrument_code, auto_parameters)
-        else:
-            modify_roll_state(
-                data=api.data,
-                instrument_code=instrument_code,
-                original_roll_state=roll_data.original_roll_status,
-                roll_state_required=roll_state_required,
-                confirm_adjusted_price_change=False,
+    contracts = dataContracts(data)
+    failures = {}
+    instruments = sorted(diagPrices(data).get_list_of_instruments_in_multiple_prices())
+    for instrument_code in instruments:
+        try:
+            if include_instrument_in_auto_cycle(data, instrument_code, days_ahead):
+                check_and_update_roll(api, contracts, instrument_code, auto_parameters)
+        except Exception as error:
+            failures[instrument_code] = str(error) or type(error).__name__
+            data.log.critical(
+                f"{instrument_code}: scheduled roll check failed", exc_info=True
             )
+
+    publish_roll_failures(data, "auto_check_roll_status", instruments, failures)
+    if failures:
+        raise RuntimeError(f"Roll checks failed for {', '.join(failures)}")
+
+
+def check_and_update_roll(
+    api: reportingApi,
+    contracts: dataContracts,
+    instrument_code: str,
+    auto_parameters: "autoRollParameters",
+) -> None:
+    validate_forward_contract(contracts, instrument_code)
+    roll_data = setup_roll_data_with_state_reporting(api.data, instrument_code)
+    required = auto_selected_roll_state_instrument(api, roll_data, auto_parameters)
+    if required is no_change_required:
+        if roll_data.original_roll_status is no_open_state:
+            roll_state_is_now_no_open(api.data, instrument_code)
+        warn_not_rolling(instrument_code, auto_parameters)
+    elif (
+        modify_roll_state(
+            api.data,
+            instrument_code,
+            roll_data.original_roll_status,
+            required,
+            confirm_adjusted_price_change=False,
+        )
+        is failure
+    ):
+        raise RuntimeError("could not roll adjusted prices")
+
+    days_until_roll = contracts.days_until_roll(instrument_code)
+    if days_until_roll < 0:
+        api.data.log.warning(
+            f"{instrument_code}: preferred roll is {-days_until_roll}d overdue"
+        )
+    multiple = diagPrices(api.data).get_multiple_prices(instrument_code)
+    current_carry = multiple.CARRY_CONTRACT.iloc[-1]
+    last_carry = multiple.CARRY.where(
+        multiple.CARRY_CONTRACT == current_carry
+    ).last_valid_index()
+    last_price = multiple.PRICE.last_valid_index()
+    if last_carry is None or (
+        last_price is not None and (last_price.date() - last_carry.date()).days > 3
+    ):
+        raise RuntimeError(f"CARRY {current_carry} is stale (last price {last_carry})")
 
 
 def get_days_ahead_to_consider_when_auto_cycling() -> int:
@@ -427,7 +467,10 @@ def auto_selected_roll_state_instrument(
         roll_state_required = get_roll_state_required(roll_data)
 
     original_roll_status = roll_data.original_roll_status
-    if original_roll_status == roll_state_required:
+    if (
+        original_roll_status == roll_state_required
+        and roll_state_required is not roll_adj_state
+    ):
         print_with_landing_strips_around(
             "Roll status already set to %s for %s: not changing"
             % (original_roll_status, roll_data.instrument_code)
@@ -691,25 +734,32 @@ def modify_roll_state(
     roll_state_required: RollState,
     confirm_adjusted_price_change: bool = True,
 ):
-    if roll_state_required == original_roll_state:
+    if (
+        roll_state_required == original_roll_state
+        and roll_state_required is not roll_adj_state
+    ):
         return
 
     if original_roll_state is no_open_state:
         roll_state_was_no_open_now_something_else(data, instrument_code)
 
-    update_positions = updatePositions(data)
-    update_positions.set_roll_state(instrument_code, roll_state_required)
-
     if roll_state_required is no_open_state:
         roll_state_is_now_no_open(data, instrument_code)
 
+    update_positions = updatePositions(data)
+    update_positions.set_roll_state(instrument_code, roll_state_required)
+
     if roll_state_required is roll_adj_state:
-        state_change_to_roll_adjusted_prices(
-            data=data,
-            instrument_code=instrument_code,
-            original_roll_state=original_roll_state,
-            confirm_adjusted_price_change=confirm_adjusted_price_change,
-        )
+        if (
+            state_change_to_roll_adjusted_prices(
+                data=data,
+                instrument_code=instrument_code,
+                original_roll_state=original_roll_state,
+                confirm_adjusted_price_change=confirm_adjusted_price_change,
+            )
+            is failure
+        ):
+            return failure
 
     ## Following roll states require trading: force, forceoutright, close
     check_trading_limits_for_roll_state(
@@ -742,26 +792,23 @@ def state_change_to_roll_adjusted_prices(
     # Going to roll adjusted prices
     update_positions = updatePositions(data)
 
-    roll_result = roll_adjusted_and_multiple_prices(
-        data=data,
-        instrument_code=instrument_code,
-        confirm_adjusted_price_change=confirm_adjusted_price_change,
-    )
+    roll_result = failure
+    try:
+        roll_result = roll_adjusted_and_multiple_prices(
+            data=data,
+            instrument_code=instrument_code,
+            confirm_adjusted_price_change=confirm_adjusted_price_change,
+        )
+    finally:
+        if roll_result is failure:
+            if original_roll_state is no_open_state:
+                roll_state_is_now_no_open(data, instrument_code)
+            update_positions.set_roll_state(instrument_code, original_roll_state)
 
     if roll_result is success:
-        # Return the state back to default (no roll) state
-        data.log.debug(
-            "Successful roll! Returning roll state of %s to %s"
-            % (instrument_code, default_state)
-        )
-
         update_positions.set_roll_state(instrument_code, default_state)
-    else:
-        data.log.debug(
-            "Something has gone wrong with rolling adjusted of %s! Returning roll state to previous state of %s"
-            % (instrument_code, original_roll_state)
-        )
-        update_positions.set_roll_state(instrument_code, original_roll_state)
+
+    return roll_result
 
 
 def roll_adjusted_and_multiple_prices(
@@ -805,11 +852,7 @@ def roll_adjusted_and_multiple_prices(
     try:
         rolling_adj_and_mult_object.write_new_rolled_data()
     except Exception as e:
-        data.log.warning(
-            "%s went wrong when rolling: Going to roll-back to original multiple/adjusted prices"
-            % e
-        )
-        rolling_adj_and_mult_object.rollback()
+        data.log.warning(f"Could not write rolled prices for {instrument_code}: {e}")
         return failure
 
     return success

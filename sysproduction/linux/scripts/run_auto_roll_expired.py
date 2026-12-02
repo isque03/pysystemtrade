@@ -25,15 +25,20 @@ from syscore.constants import success, failure
 from sysdata.data_blob import dataBlob
 from sysdata.mongodb.mongo_connection import mongoDb
 from sysproduction.data.prices import diagPrices, updatePrices
-from sysproduction.data.positions import updatePositions
+from sysproduction.data.positions import diagPositions, updatePositions
 from sysproduction.data.contracts import dataContracts
-from sysproduction.reporting.data.rolls import rollingAdjustedAndMultiplePrices
+from sysproduction.data.controls import updateOverrides
+from sysproduction.reporting.data.rolls import (
+    rollingAdjustedAndMultiplePrices,
+    validate_forward_contract,
+    publish_roll_failures,
+)
 from sysproduction.update_historical_prices import (
     update_historical_prices_for_instrument_and_contract,
     get_config_for_price_filtering,
 )
 from sysobjects.contracts import futuresContract
-from sysobjects.production.roll_state import roll_adj_state, default_state
+from sysobjects.production.roll_state import roll_adj_state, default_state, no_open_state
 
 STALE_DAYS_THRESHOLD = 5
 ROLL_ISSUES_COLLECTION = "auto_roll_issues"
@@ -105,10 +110,9 @@ class RollIssueStore:
             },
         )
 
-    def pending_instruments(self):
-        """Return list of instrument_codes with status='pending'."""
-        docs = self._col.find({"status": "pending"}, {"instrument_code": 1})
-        return [d["instrument_code"] for d in docs]
+    def pending_contracts(self):
+        docs = self._col.find({"status": "pending"}, {"instrument_code": 1, "price_contract": 1})
+        return {doc["instrument_code"]: doc.get("price_contract") for doc in docs}
 
     def all_issues(self):
         return list(self._col.find({}, {"_id": 0}))
@@ -119,8 +123,9 @@ def _last_real_price_date(diag, instrument_code, contract_date_str):
     try:
         contract_obj = futuresContract(instrument_code, contract_date_str)
         raw_prices = diag.get_merged_prices_for_contract_object(contract_obj).return_final_prices()
-        if len(raw_prices) > 0:
-            return raw_prices.index[-1].date()
+        last = raw_prices.last_valid_index()
+        if last is not None:
+            return last.date()
     except Exception:
         pass
     return None
@@ -193,11 +198,7 @@ def roll_instrument(data, instrument_code, store, force=False):
     """
     diag = diagPrices(data)
 
-    try:
-        mult = diag.get_multiple_prices(instrument_code)
-    except Exception as e:
-        data.log.warning(f"Could not get multiple prices for {instrument_code}: {e}")
-        return failure
+    mult = diag.get_multiple_prices(instrument_code)
 
     last_row = mult.iloc[-1]
     price_contract = str(last_row['PRICE_CONTRACT'])
@@ -228,8 +229,7 @@ def roll_instrument(data, instrument_code, store, force=False):
         # feed itself is unavailable.
         real_mask = (mult['PRICE_CONTRACT'].astype(str) == price_contract) & mult['PRICE'].notna()
         if not real_mask.any():
-            data.log.warning(f"{instrument_code}: no real PRICE found for {price_contract}, skipping")
-            return failure
+            raise RuntimeError(f"no real PRICE found for {price_contract}")
         last_real_date = mult[real_mask].index[-1].date()
 
     days_stale = (datetime.date.today() - last_real_date).days
@@ -243,9 +243,38 @@ def roll_instrument(data, instrument_code, store, force=False):
         f"— attempting programmatic roll"
     )
 
-    update_positions = updatePositions(data)
-    update_positions.set_roll_state(instrument_code, roll_adj_state)
+    try:
+        validate_forward_contract(dataContracts(data), instrument_code)
+        positions = diagPositions(data)
+        if positions.get_position_for_contract(futuresContract(instrument_code, price_contract)):
+            raise RuntimeError("position still held in the priced contract")
+    except Exception as error:
+        data.log.critical(f"{instrument_code}: automatic price roll blocked: {error}")
+        store.record_failure(instrument_code, price_contract, forward_contract, error)
+        return failure
 
+    update_positions = updatePositions(data)
+    original_state = positions.get_roll_state(instrument_code)
+    update_positions.set_roll_state(instrument_code, roll_adj_state)
+    try:
+        result = finish_roll(data, instrument_code, store, price_contract, forward_contract)
+    except Exception as error:
+        update_positions.set_roll_state(instrument_code, original_state)
+        store.record_failure(instrument_code, price_contract, forward_contract, error)
+        raise
+    if result is failure:
+        update_positions.set_roll_state(instrument_code, original_state)
+        return failure
+
+    if original_state is no_open_state:
+        updateOverrides(data).remove_temporary_override_for_instrument(instrument_code)
+    update_positions.set_roll_state(instrument_code, default_state)
+    store.record_success(instrument_code)
+    data.log.warning(f"{instrument_code}: programmatic roll succeeded → No_Roll")
+    return success
+
+
+def finish_roll(data, instrument_code, store, price_contract, forward_contract):
     # First roll attempt
     rolling_obj, err = _attempt_roll(data, instrument_code)
 
@@ -271,7 +300,6 @@ def roll_instrument(data, instrument_code, store, force=False):
                 f"{instrument_code}: roll failed after force-fetch attempt. "
                 f"Manual intervention required. Last error: {err}"
             )
-            update_positions.set_roll_state(instrument_code, default_state)
             store.record_failure(instrument_code, price_contract, forward_contract, err)
             return failure
 
@@ -291,7 +319,7 @@ def roll_instrument(data, instrument_code, store, force=False):
     except Exception:
         new_priced_contract = forward_contract
 
-    new_last_real_date = _last_real_price_date(diag, instrument_code, new_priced_contract)
+    new_last_real_date = _last_real_price_date(diagPrices(data), instrument_code, new_priced_contract)
     new_days_stale = (
         None if new_last_real_date is None
         else (datetime.date.today() - new_last_real_date).days
@@ -304,7 +332,6 @@ def roll_instrument(data, instrument_code, store, force=False):
             f"{'no' if new_last_real_date is None else f'{new_days_stale}d-stale'} "
             f"real price data. Manual intervention required."
         )
-        update_positions.set_roll_state(instrument_code, default_state)
         store.record_failure(
             instrument_code, price_contract, new_priced_contract,
             "roll target has no recent/liquid price data",
@@ -312,10 +339,6 @@ def roll_instrument(data, instrument_code, store, force=False):
         return failure
 
     rolling_obj.write_new_rolled_data()
-    update_positions.set_roll_state(instrument_code, default_state)
-    store.record_success(instrument_code)
-
-    data.log.warning(f"{instrument_code}: programmatic roll succeeded → No_Roll")
     return success
 
 
@@ -323,7 +346,7 @@ def run_auto_roll_expired():
     store = RollIssueStore()
 
     # Previously-failed instruments are always retried, regardless of staleness
-    pending = set(store.pending_instruments())
+    pending = store.pending_contracts()
     if pending:
         print(f"Retrying {len(pending)} previously-failed instruments: {sorted(pending)}")
 
@@ -332,13 +355,23 @@ def run_auto_roll_expired():
         all_instruments = diag.get_list_of_instruments_in_multiple_prices()
 
         failed = {}
-        for instrument_code in sorted(all_instruments):
-            if instrument_code in EXCLUDED_INSTRUMENTS:
+        unexpected = {}
+        checked = sorted(set(all_instruments) - EXCLUDED_INSTRUMENTS)
+        for instrument_code in checked:
+            try:
+                force_retry = instrument_code in pending
+                if force_retry and diag.get_multiple_prices(instrument_code).PRICE_CONTRACT.iloc[-1] != pending[instrument_code]:
+                    store.record_success(instrument_code)
+                    force_retry = False
+                result = roll_instrument(data, instrument_code, store, force=force_retry)
+            except Exception as error:
+                data.log.critical(f"{instrument_code}: expired roll failed", exc_info=True)
+                unexpected[instrument_code] = str(error) or type(error).__name__
                 continue
-            force_retry = instrument_code in pending
-            result = roll_instrument(data, instrument_code, store, force=force_retry)
             if result is failure:
-                failed[instrument_code] = "FAILED"
+                failed[instrument_code] = "Automatic roll could not complete"
+        publish_roll_failures(data, "run_auto_roll_expired", checked, unexpected)
+        failed.update(unexpected)
 
     if failed:
         print("\nInstruments that failed to roll (stored in auto_roll_issues):")
@@ -349,7 +382,7 @@ def run_auto_roll_expired():
 
     # Print current issue board
     all_issues = store.all_issues()
-    open_issues = [i for i in all_issues if i.get("status") != "resolved"]
+    open_issues = [i for i in all_issues if i.get("status") in ("pending", "manual_required")]
     if open_issues:
         print(f"\nOpen roll issues ({len(open_issues)}):")
         for issue in sorted(open_issues, key=lambda x: x.get("instrument_code", "")):
@@ -361,5 +394,8 @@ def run_auto_roll_expired():
             )
 
 
+    return 1 if failed else 0
+
+
 if __name__ == "__main__":
-    run_auto_roll_expired()
+    raise SystemExit(run_auto_roll_expired())
