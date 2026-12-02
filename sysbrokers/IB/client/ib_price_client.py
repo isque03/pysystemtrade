@@ -1,3 +1,5 @@
+from copy import copy
+
 from dateutil.tz import tz
 
 import datetime
@@ -276,6 +278,12 @@ class ibPriceClient(ibContractsClient):
 
         ## If live data is available a request for delayed data would be ignored by TWS.
         self.ib.reqMarketDataType(3)
+        expiry_date, suffix, _ = ibcontract.lastTradeDateOrContractMonth.partition(" ")
+        if suffix:
+            # Contract details can include an expiry time that historical requests reject.
+            ibcontract = copy(ibcontract)
+            ibcontract.lastTradeDateOrContractMonth = expiry_date
+
         bars = self.ib.reqHistoricalData(
             ibcontract,
             endDateTime="",
