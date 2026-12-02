@@ -5,6 +5,7 @@ NOTE: this does not update the roll calendar .csv files stored elsewhere. Under 
   roll info is the multiple prices series
 """
 from dataclasses import dataclass
+from datetime import date
 import numpy as np
 
 from syscore.interactive.input import (
@@ -47,6 +48,7 @@ from sysproduction.reporting.data.rolls import (
     rollingAdjustedAndMultiplePrices,
     relative_volume_in_forward_contract_versus_price,
     validate_forward_contract,
+    automatic_roll_due_date,
     publish_roll_failures,
 )
 
@@ -217,9 +219,11 @@ def check_and_update_roll(
     instrument_code: str,
     auto_parameters: "autoRollParameters",
 ) -> None:
-    validate_forward_contract(contracts, instrument_code)
+    priced = validate_forward_contract(contracts, instrument_code)
     roll_data = setup_roll_data_with_state_reporting(api.data, instrument_code)
     required = auto_selected_roll_state_instrument(api, roll_data, auto_parameters)
+    if required is roll_adj_state and date.today() < automatic_roll_due_date(priced):
+        required = no_change_required
     if required is no_change_required:
         if roll_data.original_roll_status is no_open_state:
             roll_state_is_now_no_open(api.data, instrument_code)
@@ -236,11 +240,6 @@ def check_and_update_roll(
     ):
         raise RuntimeError("could not roll adjusted prices")
 
-    days_until_roll = contracts.days_until_roll(instrument_code)
-    if days_until_roll < 0:
-        api.data.log.warning(
-            f"{instrument_code}: preferred roll is {-days_until_roll}d overdue"
-        )
     multiple = diagPrices(api.data).get_multiple_prices(instrument_code)
     current_carry = multiple.CARRY_CONTRACT.iloc[-1]
     last_carry = multiple.CARRY.where(
@@ -251,6 +250,14 @@ def check_and_update_roll(
         last_price is not None and (last_price.date() - last_carry.date()).days > 3
     ):
         raise RuntimeError(f"CARRY {current_carry} is stale (last price {last_carry})")
+
+    preferred_day = contracts.when_to_roll_priced_contract(instrument_code).date()
+    days_overdue = (date.today() - preferred_day).days
+    if days_overdue > 0:
+        raise RuntimeError(
+            f"{instrument_code}: preferred roll is {days_overdue}d overdue; "
+            f"still pricing {multiple.PRICE_CONTRACT.iloc[-1]}"
+        )
 
 
 def get_days_ahead_to_consider_when_auto_cycling() -> int:
@@ -740,6 +747,12 @@ def modify_roll_state(
     ):
         return
 
+    prepared_roll = None
+    if roll_state_required is roll_adj_state and not confirm_adjusted_price_change:
+        prepared_roll = rollingAdjustedAndMultiplePrices.for_automatic_roll(
+            data, instrument_code
+        )
+
     if original_roll_state is no_open_state:
         roll_state_was_no_open_now_something_else(data, instrument_code)
 
@@ -756,6 +769,7 @@ def modify_roll_state(
                 instrument_code=instrument_code,
                 original_roll_state=original_roll_state,
                 confirm_adjusted_price_change=confirm_adjusted_price_change,
+                prepared_roll=prepared_roll,
             )
             is failure
         ):
@@ -788,6 +802,7 @@ def state_change_to_roll_adjusted_prices(
     instrument_code: str,
     original_roll_state: RollState,
     confirm_adjusted_price_change: bool = True,
+    prepared_roll: rollingAdjustedAndMultiplePrices = None,
 ):
     # Going to roll adjusted prices
     update_positions = updatePositions(data)
@@ -798,6 +813,7 @@ def state_change_to_roll_adjusted_prices(
             data=data,
             instrument_code=instrument_code,
             confirm_adjusted_price_change=confirm_adjusted_price_change,
+            prepared_roll=prepared_roll,
         )
     finally:
         if roll_result is failure:
@@ -812,7 +828,10 @@ def state_change_to_roll_adjusted_prices(
 
 
 def roll_adjusted_and_multiple_prices(
-    data: dataBlob, instrument_code: str, confirm_adjusted_price_change: bool = True
+    data: dataBlob,
+    instrument_code: str,
+    confirm_adjusted_price_change: bool = True,
+    prepared_roll: rollingAdjustedAndMultiplePrices = None,
 ) -> status:
     """
     Roll multiple and adjusted prices
@@ -827,9 +846,17 @@ def roll_adjusted_and_multiple_prices(
     print("")
     print("Rolling adjusted prices!")
     print("")
-    rolling_adj_and_mult_object = get_roll_adjusted_multiple_prices_object(
-        data=data, instrument_code=instrument_code
-    )
+    if confirm_adjusted_price_change:
+        rolling_adj_and_mult_object = get_roll_adjusted_multiple_prices_object(
+            data, instrument_code
+        )
+    else:
+        rolling_adj_and_mult_object = (
+            prepared_roll
+            or rollingAdjustedAndMultiplePrices.for_automatic_roll(
+                data, instrument_code
+            )
+        )
     if rolling_adj_and_mult_object is failure:
         print("Error when trying to calculate roll prices")
         return failure

@@ -97,11 +97,12 @@ def test_roll_check_keeps_scanning_after_instrument_failure(monkeypatch):
 
 def test_rejects_forward_contract_outside_configured_cycle():
     contracts = Mock()
-    contracts.get_priced_contract_id.return_value = "20270100"
-    contracts.get_forward_contract_id.return_value = "20271200"
+    contracts.get_current_contract_dict.return_value = SimpleNamespace(
+        price="20270100", forward="20271200"
+    )
     priced = contracts.get_contract_date_object_with_roll_parameters.return_value
-    priced.next_held_contract.return_value.contract_date.date_str = "20270200"
-    with pytest.raises(RuntimeError, match="expected contract month 202702"):
+    priced.next_held_contract.return_value.date_str = "20270200"
+    with pytest.raises(RuntimeError, match="expected FORWARD 20270200"):
         rolls.validate_forward_contract(contracts, "CRUDE_W_micro")
 
 

@@ -24,13 +24,14 @@ import pymongo
 from syscore.constants import success, failure
 from sysdata.data_blob import dataBlob
 from sysdata.mongodb.mongo_connection import mongoDb
-from sysproduction.data.prices import diagPrices, updatePrices
+from sysproduction.data.prices import diagPrices
 from sysproduction.data.positions import diagPositions, updatePositions
 from sysproduction.data.contracts import dataContracts
 from sysproduction.data.controls import updateOverrides
 from sysproduction.reporting.data.rolls import (
     rollingAdjustedAndMultiplePrices,
-    validate_forward_contract,
+    AutomaticRollBlocked,
+    AutomaticRollTargetUnavailable,
     publish_roll_failures,
 )
 from sysproduction.update_historical_prices import (
@@ -131,19 +132,6 @@ def _last_real_price_date(diag, instrument_code, contract_date_str):
     return None
 
 
-def _attempt_roll(data, instrument_code):
-    """Try rollingAdjustedAndMultiplePrices. Returns (rolling_obj or None, exception or None)."""
-    try:
-        rolling_obj = rollingAdjustedAndMultiplePrices(
-            data, instrument_code, allow_forward_fill=False
-        )
-        _ = rolling_obj.updated_multiple_prices
-        _ = rolling_obj.new_adjusted_prices
-        return rolling_obj, None
-    except Exception as e:
-        return None, e
-
-
 def _force_fetch_contract(data, instrument_code, contract_date_str):
     """
     Register contract in MongoDB, mark as sampling, force-fetch IB prices.
@@ -192,7 +180,7 @@ def _force_fetch_contract(data, instrument_code, contract_date_str):
 
 def roll_instrument(data, instrument_code, store, force=False):
     """
-    Attempt to roll instrument_code if its PRICE_CONTRACT is stale (or force=True).
+    Check stale prices or a pending retry against the automatic roll policy.
     Records outcomes to the RollIssueStore.
     Returns success/failure.
     """
@@ -244,27 +232,23 @@ def roll_instrument(data, instrument_code, store, force=False):
     )
 
     try:
-        validate_forward_contract(dataContracts(data), instrument_code)
-        positions = diagPositions(data)
-        if positions.get_position_for_contract(futuresContract(instrument_code, price_contract)):
-            raise RuntimeError("position still held in the priced contract")
-    except Exception as error:
+        rolling_obj = prepare_roll(data, instrument_code)
+        if rolling_obj.current_multiple_prices.current_contract_dict().price != price_contract:
+            raise AutomaticRollBlocked("priced contract changed while preparing the retry")
+    except AutomaticRollBlocked as error:
         data.log.critical(f"{instrument_code}: automatic price roll blocked: {error}")
         store.record_failure(instrument_code, price_contract, forward_contract, error)
         return failure
 
     update_positions = updatePositions(data)
-    original_state = positions.get_roll_state(instrument_code)
+    original_state = diagPositions(data).get_roll_state(instrument_code)
     update_positions.set_roll_state(instrument_code, roll_adj_state)
     try:
-        result = finish_roll(data, instrument_code, store, price_contract, forward_contract)
+        rolling_obj.write_new_rolled_data()
     except Exception as error:
         update_positions.set_roll_state(instrument_code, original_state)
         store.record_failure(instrument_code, price_contract, forward_contract, error)
         raise
-    if result is failure:
-        update_positions.set_roll_state(instrument_code, original_state)
-        return failure
 
     if original_state is no_open_state:
         updateOverrides(data).remove_temporary_override_for_instrument(instrument_code)
@@ -274,78 +258,19 @@ def roll_instrument(data, instrument_code, store, force=False):
     return success
 
 
-def finish_roll(data, instrument_code, store, price_contract, forward_contract):
-    # First roll attempt
-    rolling_obj, err = _attempt_roll(data, instrument_code)
-
-    if rolling_obj is None:
-        data.log.warning(
-            f"{instrument_code}: initial roll attempt failed ({err}) "
-            f"— will try force-fetching FORWARD contract"
-        )
-
-        fetched = False
-        if forward_contract and forward_contract not in ('nan', 'None', ''):
-            fetched = _force_fetch_contract(data, instrument_code, forward_contract)
-        else:
-            data.log.warning(
-                f"{instrument_code}: no FORWARD_CONTRACT in multiple prices, cannot force-fetch"
-            )
-
-        if fetched:
-            rolling_obj, err = _attempt_roll(data, instrument_code)
-
-        if rolling_obj is None:
-            data.log.critical(
-                f"{instrument_code}: roll failed after force-fetch attempt. "
-                f"Manual intervention required. Last error: {err}"
-            )
-            store.record_failure(instrument_code, price_contract, forward_contract, err)
-            return failure
-
-    # Liquidity gate on the roll TARGET before finalizing.
-    #
-    # Without this, a roll can mechanically "succeed" (pysystemtrade can compute
-    # a valid backadjustment splice) purely from a thin historical overlap, even
-    # though the resulting priced contract has no real going-forward liquidity.
-    # That contract then immediately looks stale again next run, triggering
-    # another roll — a runaway ratchet that marched GOLD through 11 contracts
-    # in 5 weeks (Oct'26 -> Jun'28) before landing on a contract IB had no
-    # price data for at all. Refusing to finalize into an illiquid target
-    # breaks the cascade: the roll fails and surfaces in auto_roll_issues for
-    # manual review instead of silently advancing further.
+def prepare_roll(data, instrument_code: str):
     try:
-        new_priced_contract = str(rolling_obj.updated_multiple_prices.iloc[-1]['PRICE_CONTRACT'])
-    except Exception:
-        new_priced_contract = forward_contract
-
-    new_last_real_date = _last_real_price_date(diagPrices(data), instrument_code, new_priced_contract)
-    new_days_stale = (
-        None if new_last_real_date is None
-        else (datetime.date.today() - new_last_real_date).days
-    )
-
-    if new_last_real_date is None or new_days_stale > STALE_DAYS_THRESHOLD:
-        data.log.critical(
-            f"{instrument_code}: refusing to finalize roll into {new_priced_contract} — "
-            f"target contract has "
-            f"{'no' if new_last_real_date is None else f'{new_days_stale}d-stale'} "
-            f"real price data. Manual intervention required."
-        )
-        store.record_failure(
-            instrument_code, price_contract, new_priced_contract,
-            "roll target has no recent/liquid price data",
-        )
-        return failure
-
-    rolling_obj.write_new_rolled_data()
-    return success
+        return rollingAdjustedAndMultiplePrices.for_automatic_roll(data, instrument_code)
+    except AutomaticRollTargetUnavailable as error:
+        if not _force_fetch_contract(data, instrument_code, error.target_contract):
+            raise
+        return rollingAdjustedAndMultiplePrices.for_automatic_roll(data, instrument_code)
 
 
 def run_auto_roll_expired():
     store = RollIssueStore()
 
-    # Previously-failed instruments are always retried, regardless of staleness
+    # A pending issue bypasses the staleness trigger, but not roll eligibility.
     pending = store.pending_contracts()
     if pending:
         print(f"Retrying {len(pending)} previously-failed instruments: {sorted(pending)}")

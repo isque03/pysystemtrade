@@ -1,5 +1,5 @@
 from copy import copy
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 import re
 
 from pymongo import UpdateOne
@@ -8,6 +8,7 @@ import numpy as np
 import pandas as pd
 
 from syscore.constants import success, failure
+from syscore.exceptions import missingData, missingFile
 from sysdata.data_blob import dataBlob
 from sysobjects.adjusted_prices import futuresAdjustedPrices
 from sysobjects.contracts import futuresContract
@@ -17,8 +18,10 @@ from sysobjects.dict_of_named_futures_per_contract_prices import (
     carry_name,
     price_name,
     contract_column_names,
+    setOfNamedContracts,
 )
 from sysobjects.instruments import futuresInstrument
+from sysobjects.rolls import contractDateWithRollParameters
 from sysobjects.multiple_prices import futuresMultiplePrices, singleRowMultiplePrices
 
 from sysproduction.data.contracts import dataContracts
@@ -67,18 +70,166 @@ def publish_roll_failures(
         issues.delete_many({"status": {"$exists": False}, "job_failures": {}})
 
 
-def validate_forward_contract(contracts: dataContracts, instrument_code: str) -> None:
-    priced = contracts.get_priced_contract_id(instrument_code)
-    forward = contracts.get_forward_contract_id(instrument_code)
+class AutomaticRollBlocked(RuntimeError):
+    """An automatic price roll lacks the required evidence."""
+
+
+class AutomaticRollTargetUnavailable(AutomaticRollBlocked):
+    """The expected target can be fetched again before rechecking eligibility."""
+
+    def __init__(self, target_contract: str, message: str):
+        super().__init__(message)
+        self.target_contract = target_contract
+
+
+def validate_forward_contract(
+    contracts: dataContracts, instrument_code: str, current: setOfNamedContracts = None
+) -> contractDateWithRollParameters:
+    if current is None:
+        current = contracts.get_current_contract_dict(instrument_code)
+    priced, forward = str(current.price), str(current.forward)
     roll_date = contracts.get_contract_date_object_with_roll_parameters(
         instrument_code, priced
     )
-    expected = roll_date.next_held_contract().contract_date.date_str
-    if str(forward)[:6] != expected[:6] or str(forward) <= str(priced):
-        raise RuntimeError(
-            f"{instrument_code}: PRICE {priced} has FORWARD {forward}, "
-            f"expected contract month {expected[:6]}"
+    expected = roll_date.next_held_contract().date_str
+    if forward != expected or forward <= priced:
+        raise AutomaticRollBlocked(
+            f"{instrument_code}: PRICE {priced} has FORWARD {forward}, expected FORWARD {expected}"
         )
+    return roll_date
+
+
+def automatic_roll_due_date(priced: contractDateWithRollParameters) -> date:
+    return min(priced.desired_roll_date, priced.contract_date.expiry_date).date()
+
+
+MAX_ROLL_TARGET_AGE_DAYS = 5
+
+
+def _automatic_roll_bars(diag: diagPrices, contract: futuresContract) -> pd.DataFrame:
+    prices = diag.get_merged_prices_for_contract_object(contract).sort_index()
+    if prices.empty:
+        return prices
+    if not isinstance(prices.index, pd.DatetimeIndex) or prices.index.hasnans:
+        raise AutomaticRollBlocked(f"{contract}: invalid raw price timestamps")
+    if prices.index.has_duplicates:
+        raise AutomaticRollBlocked(f"{contract}: duplicate raw price timestamps")
+    return prices.loc[np.isfinite(prices.FINAL)]
+
+
+def _load_automatic_roll_bars(
+    data: dataBlob,
+    contracts: dataContracts,
+    instrument: str,
+    current: setOfNamedContracts,
+    today: date,
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    expiry = contracts.get_actual_expiry(instrument, current.forward).date()
+    if today > expiry:
+        raise AutomaticRollBlocked(
+            f"{instrument}: target {current.forward} is already expired"
+        )
+
+    diag = diagPrices(data)
+    try:
+        target = _automatic_roll_bars(
+            diag, futuresContract(instrument, current.forward)
+        )
+    except (missingData, missingFile) as error:
+        raise AutomaticRollTargetUnavailable(
+            current.forward,
+            f"{instrument}: target {current.forward} has no raw price history",
+        ) from error
+    if target.empty:
+        raise AutomaticRollTargetUnavailable(
+            current.forward,
+            f"{instrument}: target {current.forward} has no observed prices",
+        )
+    target = target.loc[: str(today)]
+    cutoff = pd.Timestamp(today - timedelta(days=MAX_ROLL_TARGET_AGE_DAYS))
+    recent = target.loc[cutoff:]
+    if not (np.isfinite(recent.VOLUME) & (recent.VOLUME > 0)).any():
+        raise AutomaticRollTargetUnavailable(
+            current.forward,
+            f"{instrument}: target {current.forward} has no trade in the last "
+            f"{MAX_ROLL_TARGET_AGE_DAYS} calendar days",
+        )
+    try:
+        old = _automatic_roll_bars(diag, futuresContract(instrument, current.price))
+    except (missingData, missingFile) as error:
+        raise AutomaticRollBlocked(
+            f"{instrument}: priced contract {current.price} has no raw price history"
+        ) from error
+    if old.empty:
+        raise AutomaticRollBlocked(
+            f"{instrument}: priced contract {current.price} has no observed prices"
+        )
+    return old, target
+
+
+def _observed_splice(
+    current: futuresMultiplePrices,
+    old_bars: pd.DataFrame,
+    target_bars: pd.DataFrame,
+    due: date,
+    expiry: date,
+) -> pd.Timestamp:
+    overlap = old_bars.index.intersection(target_bars.index)
+    eligible = overlap[
+        (overlap >= current.index[-1])
+        & (overlap >= pd.Timestamp(due))
+        & (overlap < pd.Timestamp(expiry) + timedelta(days=1))
+    ]
+    if eligible.empty:
+        raise AutomaticRollBlocked(
+            "no observed PRICE/FORWARD overlap at or after the published tail "
+            "within the roll window; historical replay may be needed"
+        )
+    return eligible.max()
+
+
+def _extend_to_observed_splice(
+    current: futuresMultiplePrices,
+    old_bars: pd.DataFrame,
+    target_bars: pd.DataFrame,
+    splice: pd.Timestamp,
+    old_carry: pd.Series,
+) -> futuresMultiplePrices:
+    rows = current.copy()
+    tail = rows.index[-1]
+    if tail == splice:
+        for name, raw in (("PRICE", old_bars), ("FORWARD", target_bars)):
+            published = rows.at[tail, name]
+            observed = raw.FINAL.at[splice]
+            if pd.notna(published) and published != observed:
+                raise AutomaticRollBlocked(
+                    f"published {name} differs from its raw bar at {splice}"
+                )
+            rows.at[tail, name] = observed
+    else:
+        old_prices = old_bars.FINAL.loc[tail:splice]
+        old_prices = old_prices.loc[old_prices.index > tail]
+        new_rows = rows.iloc[-1:].reindex(old_prices.index)
+        for column in contract_column_names.values():
+            new_rows[column] = rows[column].iloc[-1]
+        new_rows["PRICE"] = old_prices
+        new_rows["CARRY"] = old_carry.reindex(old_prices.index)
+        new_rows["FORWARD"] = target_bars.FINAL.reindex(old_prices.index)
+        rows = pd.concat([rows, new_rows])
+    return futuresMultiplePrices(rows)
+
+
+def _optional_old_carry_prices(
+    data: dataBlob, instrument: str, carry: str
+) -> pd.Series:
+    if pd.isna(carry):
+        return pd.Series(dtype=float)
+    try:
+        return _automatic_roll_bars(
+            diagPrices(data), futuresContract(instrument, carry)
+        ).FINAL
+    except (missingData, missingFile):
+        return pd.Series(dtype=float)
 
 
 def get_roll_data_for_instrument(instrument_code, data):
@@ -177,6 +328,57 @@ class rollingAdjustedAndMultiplePrices(object):
         self.data = data
         self.instrument_code = instrument_code
         self.allow_forward_fill = allow_forward_fill
+
+    @classmethod
+    def for_automatic_roll(
+        cls, data: dataBlob, instrument_code: str, today: date = None
+    ):
+        today = date.today() if today is None else today
+        roll = cls(data, instrument_code)
+        current = roll.current_multiple_prices
+        if (
+            current.empty
+            or not isinstance(current.index, pd.DatetimeIndex)
+            or current.index.hasnans
+            or not current.index.is_monotonic_increasing
+            or not current.index.is_unique
+        ):
+            raise AutomaticRollBlocked(
+                f"{instrument_code}: invalid published multiple price history"
+            )
+        contracts = dataContracts(data)
+        current_ids = current.current_contract_dict()
+        priced = validate_forward_contract(contracts, instrument_code, current_ids)
+        due = automatic_roll_due_date(priced)
+        if today < due:
+            raise AutomaticRollBlocked(
+                f"{instrument_code}: roll is not due before {due}"
+            )
+        old_contract = futuresContract(instrument_code, current_ids.price)
+        if diagPositions(data).get_position_for_contract(old_contract) != 0:
+            raise AutomaticRollBlocked(
+                f"{instrument_code}: position still held in the priced contract"
+            )
+
+        old_bars, target_bars = _load_automatic_roll_bars(
+            data, contracts, instrument_code, current_ids, today
+        )
+        splice = _observed_splice(
+            current, old_bars, target_bars, due, priced.contract_date.expiry_date.date()
+        )
+        old_carry = (
+            _optional_old_carry_prices(data, instrument_code, current_ids.carry)
+            if splice > current.index[-1]
+            else pd.Series(dtype=float)
+        )
+        ready = _extend_to_observed_splice(
+            current, old_bars, target_bars, splice, old_carry
+        )
+        roll._updated_multiple_prices = update_multiple_prices_on_roll(
+            data, ready, instrument_code
+        )
+        _ = roll.new_adjusted_prices
+        return roll
 
     def compare_old_and_new_prices(self):
         # We want user input before we do anything
