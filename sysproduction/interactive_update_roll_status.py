@@ -50,6 +50,7 @@ from sysproduction.reporting.data.rolls import (
     validate_forward_contract,
     automatic_roll_due_date,
     publish_roll_failures,
+    EXCLUDED_INSTRUMENTS,
 )
 
 
@@ -197,7 +198,10 @@ def update_roll_status_full_auto(api: reportingApi, data: dataBlob):
     auto_parameters = get_auto_roll_parameters(data)
     contracts = dataContracts(data)
     failures = {}
-    instruments = sorted(diagPrices(data).get_list_of_instruments_in_multiple_prices())
+    all_instruments = sorted(
+        diagPrices(data).get_list_of_instruments_in_multiple_prices()
+    )
+    instruments = [code for code in all_instruments if code not in EXCLUDED_INSTRUMENTS]
     for instrument_code in instruments:
         try:
             if include_instrument_in_auto_cycle(data, instrument_code, days_ahead):
@@ -208,7 +212,8 @@ def update_roll_status_full_auto(api: reportingApi, data: dataBlob):
                 f"{instrument_code}: scheduled roll check failed", exc_info=True
             )
 
-    publish_roll_failures(data, "auto_check_roll_status", instruments, failures)
+    # Excluded instruments count as checked so their stale failures are cleared.
+    publish_roll_failures(data, "auto_check_roll_status", all_instruments, failures)
     if failures:
         raise RuntimeError(f"Roll checks failed for {', '.join(failures)}")
 
@@ -239,25 +244,44 @@ def check_and_update_roll(
         is failure
     ):
         raise RuntimeError("could not roll adjusted prices")
+    elif required is roll_adj_state:
+        # Just rolled: the new carry contract has no published CARRY until the
+        # next price update, and the new priced contract is not yet due.
+        return
 
     multiple = diagPrices(api.data).get_multiple_prices(instrument_code)
     current_carry = multiple.CARRY_CONTRACT.iloc[-1]
-    last_carry = multiple.CARRY.where(
-        multiple.CARRY_CONTRACT == current_carry
-    ).last_valid_index()
-    last_price = multiple.PRICE.last_valid_index()
-    if last_carry is None or (
-        last_price is not None and (last_price.date() - last_carry.date()).days > 3
-    ):
-        raise RuntimeError(f"CARRY {current_carry} is stale (last price {last_carry})")
+    if not carry_contract_has_expired(contracts, instrument_code, current_carry):
+        last_carry = multiple.CARRY.where(
+            multiple.CARRY_CONTRACT == current_carry
+        ).last_valid_index()
+        last_price = multiple.PRICE.last_valid_index()
+        if last_carry is None or (
+            last_price is not None and (last_price.date() - last_carry.date()).days > 3
+        ):
+            raise RuntimeError(
+                f"CARRY {current_carry} is stale (last price {last_carry})"
+            )
 
     preferred_day = contracts.when_to_roll_priced_contract(instrument_code).date()
     days_overdue = (date.today() - preferred_day).days
     if days_overdue > 0:
-        raise RuntimeError(
+        overdue = (
             f"{instrument_code}: preferred roll is {days_overdue}d overdue; "
             f"still pricing {multiple.PRICE_CONTRACT.iloc[-1]}"
         )
+        days_to_expiry = (priced.contract_date.expiry_date.date() - date.today()).days
+        if days_to_expiry <= auto_parameters.near_expiry_days:
+            raise RuntimeError(f"{overdue}; price contract expires in {days_to_expiry}d")
+        api.data.log.warning(overdue)
+
+
+def carry_contract_has_expired(
+    contracts: dataContracts, instrument_code: str, carry_contract: str
+) -> bool:
+    # A carry contract that expires first (CarryOffset -1) has no prices left to publish.
+    expiry = contracts.get_actual_expiry(instrument_code, carry_contract)
+    return expiry.date() < date.today()
 
 
 def get_days_ahead_to_consider_when_auto_cycling() -> int:
@@ -509,6 +533,12 @@ def suggest_roll_state_for_instrument(
 
     if expired_and_auto_rolling_expired and no_position_held:
         ## contract expired so roll regardless of liquidity
+        return RollState.Roll_Adjusted
+
+    if roll_data.days_until_roll < 0 and no_position_held:
+        ## past the preferred roll date with nothing to trade: roll the price
+        ## series rather than keep pricing an ageing contract. The automatic
+        ## roll still requires a recent trade in the forward.
         return RollState.Roll_Adjusted
 
     if forward_liquid:

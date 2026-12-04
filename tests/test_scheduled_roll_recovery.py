@@ -149,6 +149,7 @@ def test_fresh_price_does_not_hide_stale_carry(monkeypatch):
     api = Mock()
     contracts = Mock()
     contracts.days_until_roll.return_value = -5
+    contracts.get_actual_expiry.return_value = pd.Timestamp("2027-01-01")
     prices = Mock()
     prices.get_multiple_prices.return_value = pd.DataFrame(
         {
@@ -214,4 +215,32 @@ def test_publish_roll_failure_preserves_the_other_job_and_clears_only_checked_su
     )
     issues.delete_many.assert_called_once_with(
         {"status": {"$exists": False}, "job_failures": {}},
+    )
+
+
+def test_roll_check_skips_excluded_instruments_and_clears_their_failures(monkeypatch):
+    data = Mock()
+    check = Mock()
+    publish = Mock()
+    monkeypatch.setattr(interactive, "publish_roll_failures", publish)
+    prices = Mock()
+    prices.get_list_of_instruments_in_multiple_prices.return_value = [
+        "MCL",
+        "EDOLLAR",
+        "US2Y_micro",
+    ]
+    monkeypatch.setattr(interactive, "diagPrices", Mock(return_value=prices))
+    monkeypatch.setattr(interactive, "dataContracts", Mock())
+    monkeypatch.setattr(
+        interactive, "get_days_ahead_to_consider_when_auto_cycling", lambda: 10
+    )
+    monkeypatch.setattr(interactive, "get_auto_roll_parameters", Mock())
+    monkeypatch.setattr(
+        interactive, "include_instrument_in_auto_cycle", lambda *args: True
+    )
+    monkeypatch.setattr(interactive, "check_and_update_roll", check)
+    interactive.update_roll_status_full_auto(Mock(), data)
+    assert [call.args[2] for call in check.call_args_list] == ["MCL"]
+    publish.assert_called_once_with(
+        data, "auto_check_roll_status", ["EDOLLAR", "MCL", "US2Y_micro"], {}
     )
