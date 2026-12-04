@@ -70,6 +70,14 @@ def publish_roll_failures(
         issues.delete_many({"status": {"$exists": False}, "job_failures": {}})
 
 
+# Instruments permanently excluded from automatic rolls and scheduled roll checks
+# (discontinued or not traded).
+EXCLUDED_INSTRUMENTS = {
+    "EDOLLAR",  # discontinued (replaced by SOFR/SR3 in 2023)
+    "US2Y_micro",  # not traded: insufficient volume
+}
+
+
 class AutomaticRollBlocked(RuntimeError):
     """An automatic price roll lacks the required evidence."""
 
@@ -181,11 +189,59 @@ def _observed_splice(
         & (overlap < pd.Timestamp(expiry) + timedelta(days=1))
     ]
     if eligible.empty:
-        raise AutomaticRollBlocked(
-            "no observed PRICE/FORWARD overlap at or after the published tail "
-            "within the roll window; historical replay may be needed"
-        )
+        raise AutomaticRollBlocked(NO_OBSERVED_OVERLAP)
     return eligible.max()
+
+
+NO_OBSERVED_OVERLAP = (
+    "no observed PRICE/FORWARD overlap at or after the published tail "
+    "within the roll window; historical replay may be needed"
+)
+
+# Covers a weekend plus a holiday between the last common daily bar and the tail.
+MAX_SPREAD_AGE = timedelta(days=4)
+
+
+def _tail_with_recent_spread(
+    current: futuresMultiplePrices,
+    old_bars: pd.DataFrame,
+    target_bars: pd.DataFrame,
+    due: date,
+    expiry: date,
+) -> futuresMultiplePrices:
+    """Fill the one missing leg of the published tail from a recent observed spread.
+
+    Intraday updates move the published tail past the last bar both contracts
+    share, and a thin forward may only print a daily settlement. The roll
+    differential then comes from the latest bar both contracts printed, at most
+    MAX_SPREAD_AGE before the tail. The leg that is published must match its raw bar.
+    """
+    tail = current.index[-1]
+    overlap = old_bars.index.intersection(target_bars.index)
+    eligible = overlap[(overlap < tail) & (overlap >= tail - MAX_SPREAD_AGE)]
+    # The roll lands on the tail, so the tail (not the spread bar) must be in the window.
+    in_window = pd.Timestamp(due) <= tail < pd.Timestamp(expiry) + timedelta(days=1)
+    if eligible.empty or not in_window:
+        raise AutomaticRollBlocked(NO_OBSERVED_OVERLAP)
+    spread_at = eligible.max()
+    spread = target_bars.FINAL.at[spread_at] - old_bars.FINAL.at[spread_at]
+
+    rows = current.copy()
+    price, forward = rows.at[tail, "PRICE"], rows.at[tail, "FORWARD"]
+    if pd.notna(price) and pd.isna(forward):
+        _require_observed(old_bars, tail, price, "PRICE")
+        rows.at[tail, "FORWARD"] = price + spread
+    elif pd.isna(price) and pd.notna(forward):
+        _require_observed(target_bars, tail, forward, "FORWARD")
+        rows.at[tail, "PRICE"] = forward - spread
+    else:
+        raise AutomaticRollBlocked(NO_OBSERVED_OVERLAP)
+    return futuresMultiplePrices(rows)
+
+
+def _require_observed(bars: pd.DataFrame, when: pd.Timestamp, value, name: str):
+    if when not in bars.index or bars.FINAL.at[when] != value:
+        raise AutomaticRollBlocked(f"published {name} at {when} is not an observed bar")
 
 
 def _extend_to_observed_splice(
@@ -363,17 +419,22 @@ class rollingAdjustedAndMultiplePrices(object):
         old_bars, target_bars = _load_automatic_roll_bars(
             data, contracts, instrument_code, current_ids, today
         )
-        splice = _observed_splice(
-            current, old_bars, target_bars, due, priced.contract_date.expiry_date.date()
-        )
-        old_carry = (
-            _optional_old_carry_prices(data, instrument_code, current_ids.carry)
-            if splice > current.index[-1]
-            else pd.Series(dtype=float)
-        )
-        ready = _extend_to_observed_splice(
-            current, old_bars, target_bars, splice, old_carry
-        )
+        expiry = priced.contract_date.expiry_date.date()
+        try:
+            splice = _observed_splice(current, old_bars, target_bars, due, expiry)
+        except AutomaticRollBlocked:
+            ready = _tail_with_recent_spread(
+                current, old_bars, target_bars, due, expiry
+            )
+        else:
+            old_carry = (
+                _optional_old_carry_prices(data, instrument_code, current_ids.carry)
+                if splice > current.index[-1]
+                else pd.Series(dtype=float)
+            )
+            ready = _extend_to_observed_splice(
+                current, old_bars, target_bars, splice, old_carry
+            )
         roll._updated_multiple_prices = update_multiple_prices_on_roll(
             data, ready, instrument_code
         )

@@ -32,6 +32,9 @@ TAIL = "2026-12-02 14:00"
 EARLIER = "2026-12-01 14:00"
 
 
+PARAMS = SimpleNamespace(near_expiry_days=10)
+
+
 def bars(*observations):
     times = pd.DatetimeIndex([time for time, _, _ in observations])
     prices = np.array([price for _, price, _ in observations], dtype=float)
@@ -60,7 +63,11 @@ def market(monkeypatch):
     monkeypatch.setattr(rolls, "date", FixedDate)
     monkeypatch.setattr(scheduled, "date", FixedDate)
     params = rollParameters("FGHJKMNQUVXZ", "FGHJKMNQUVXZ", roll_offset_day=-10)
-    expiry = {OLD: expiryDate(2026, 12, 5), TARGET: expiryDate(2027, 1, 15)}
+    expiry = {
+        OLD_CARRY: expiryDate(2026, 12, 3),
+        OLD: expiryDate(2026, 12, 5),
+        TARGET: expiryDate(2027, 1, 15),
+    }
     positions = Mock()
     positions.get_position_for_contract.return_value = 0
     positions.get_roll_state.return_value = default_state
@@ -491,9 +498,9 @@ def test_scheduled_check_distinguishes_preference_date_from_an_overdue_unrolled_
 
     if days_ago > 0:
         with pytest.raises(RuntimeError, match="preferred roll is 2d overdue"):
-            scheduled.check_and_update_roll(api, market.contracts, INSTRUMENT, Mock())
+            scheduled.check_and_update_roll(api, market.contracts, INSTRUMENT, PARAMS)
     else:
-        scheduled.check_and_update_roll(api, market.contracts, INSTRUMENT, Mock())
+        scheduled.check_and_update_roll(api, market.contracts, INSTRUMENT, PARAMS)
     assert modify.called == (decision is RollState.No_Roll)
 
 
@@ -529,3 +536,132 @@ def test_stale_trade_cannot_be_refreshed_by_a_zero_volume_settlement(market):
     market.raw[TARGET] = bars(("2026-11-26 23:00", 69, 1), (TAIL, 68, 0))
     with pytest.raises(rolls.AutomaticRollTargetUnavailable, match="no trade"):
         prepare(market)
+
+
+@pytest.mark.parametrize("missing", ["FORWARD", "PRICE"])
+def test_thin_leg_uses_the_latest_shared_daily_bar_spread(market, missing):
+    settle = "2026-12-01 23:00"
+    market.multiple.at[pd.Timestamp(TAIL), missing] = np.nan
+    market.raw[OLD] = bars((settle, 74, 50), (TAIL, 70, 100))
+    market.raw[TARGET] = bars((settle, 71, 20), (TAIL, 68, 0))
+    if missing == "FORWARD":
+        market.raw[TARGET] = bars((settle, 71, 20))
+    else:
+        market.raw[OLD] = bars((settle, 74, 50))
+    tail = prepare(market).updated_multiple_prices.loc[pd.Timestamp(TAIL)]
+    # The observed settlement spread (71 - 74) sets the missing leg.
+    assert tail.FORWARD - tail.PRICE == pytest.approx(-3.0)
+    assert tail[{"FORWARD": "PRICE", "PRICE": "FORWARD"}[missing]] in (70.0, 68.0)
+
+
+def test_shared_bar_spread_must_be_recent(market):
+    settle = "2026-11-27 23:00"  # more than MAX_SPREAD_AGE before the tail
+    market.multiple.at[pd.Timestamp(TAIL), "FORWARD"] = np.nan
+    market.raw[OLD] = bars((settle, 74, 50), (TAIL, 70, 100))
+    market.raw[TARGET] = bars((settle, 71, 20), ("2026-11-30 20:00", 71, 20))
+    with pytest.raises(rolls.AutomaticRollBlocked, match="no observed PRICE/FORWARD"):
+        prepare(market)
+
+
+def test_spread_from_before_the_due_date_can_set_a_due_tail(market):
+    # Today's due tail can take yesterday's settlement spread.
+    market.expiry[OLD] = expiryDate(2026, 12, 12)  # due 2026-12-02 with offset -10
+    settle = "2026-12-01 23:00"
+    market.multiple.at[pd.Timestamp(TAIL), "FORWARD"] = np.nan
+    market.raw[OLD] = bars((settle, 74, 50), (TAIL, 70, 100))
+    market.raw[TARGET] = bars((settle, 71, 20))
+    tail = prepare(market).updated_multiple_prices.loc[pd.Timestamp(TAIL)]
+    assert tail[["PRICE", "FORWARD"]].tolist() == [70.0, 67.0]
+
+
+def test_shared_bar_spread_requires_the_published_leg_to_be_observed(market):
+    market.multiple.at[pd.Timestamp(TAIL), "FORWARD"] = np.nan
+    market.raw[OLD] = bars((EARLIER, 75, 60), (TAIL, 69, 100))
+    market.raw[TARGET] = bars((EARLIER, 73, 70))
+    with pytest.raises(rolls.AutomaticRollBlocked, match="not an observed bar"):
+        prepare(market)
+
+
+def _scheduled_check(market, monkeypatch, decision, modify_result=None):
+    monkeypatch.setattr(scheduled, "diagPrices", Mock(return_value=market.diag))
+    monkeypatch.setattr(
+        scheduled,
+        "setup_roll_data_with_state_reporting",
+        Mock(return_value=SimpleNamespace(original_roll_status=default_state)),
+    )
+    monkeypatch.setattr(
+        scheduled, "auto_selected_roll_state_instrument", Mock(return_value=decision)
+    )
+    monkeypatch.setattr(scheduled, "modify_roll_state", Mock(return_value=modify_result))
+    api = SimpleNamespace(data=market.data)
+    scheduled.check_and_update_roll(api, market.contracts, INSTRUMENT, PARAMS)
+
+
+def test_completed_roll_skips_checks_on_the_new_carry_and_priced_contracts(
+    market, monkeypatch
+):
+    market.multiple["CARRY"] = np.nan
+    market.contracts.when_to_roll_priced_contract.return_value = pd.Timestamp(
+        "2026-11-01"
+    )
+    _scheduled_check(market, monkeypatch, roll_adj_state)
+
+
+def test_expired_carry_contract_is_not_reported_as_stale(market, monkeypatch):
+    market.multiple["CARRY"] = np.nan
+    market.expiry[OLD_CARRY] = expiryDate(2026, 11, 24)
+    market.contracts.when_to_roll_priced_contract.return_value = pd.Timestamp(TODAY)
+    _scheduled_check(market, monkeypatch, scheduled.no_change_required)
+    market.expiry[OLD_CARRY] = expiryDate(2026, 12, 3)
+    with pytest.raises(RuntimeError, match="CARRY 20261200 is stale"):
+        _scheduled_check(market, monkeypatch, scheduled.no_change_required)
+
+
+def test_overdue_roll_only_fails_close_to_price_expiry(market, monkeypatch):
+    market.contracts.when_to_roll_priced_contract.return_value = pd.Timestamp(
+        "2026-11-20"
+    )
+    market.expiry[OLD] = expiryDate(2026, 12, 13)  # 11 days away: warn only
+    _scheduled_check(market, monkeypatch, scheduled.no_change_required)
+    market.data.log.warning.assert_called_once()
+    assert "12d overdue" in market.data.log.warning.call_args.args[0]
+    market.expiry[OLD] = expiryDate(2026, 12, 12)  # 10 days away: fail
+    with pytest.raises(RuntimeError, match="12d overdue.*expires in 10d"):
+        _scheduled_check(market, monkeypatch, scheduled.no_change_required)
+
+
+def _roll_data(days_until_roll, position, relative_volume=0.1, forward_volume=20):
+    return scheduled.RollDataWithStateReporting(
+        instrument_code=INSTRUMENT,
+        original_roll_status=RollState.No_Open,
+        position_priced_contract=position,
+        allowable_roll_states_as_list_of_str=[],
+        days_until_roll=days_until_roll,
+        relative_volume=relative_volume,
+        absolute_forward_volume=forward_volume,
+        days_until_expiry=30,
+    )
+
+
+@pytest.mark.parametrize(
+    "days_until_roll, position, expected",
+    [
+        (-1, 0, roll_adj_state),  # past the roll date, nothing held: roll prices
+        (-1, 2, RollState.No_Open),  # position held: never roll prices around it
+        (0, 0, RollState.No_Open),  # due today but not yet past: wait for volume
+        (20, 0, RollState.No_Roll),
+    ],
+)
+def test_illiquid_forward_rolls_prices_once_past_the_preferred_date_without_position(
+    days_until_roll, position, expected
+):
+    params = scheduled.autoRollParameters(
+        auto_roll_if_relative_volume_higher_than=1.0,
+        min_relative_volume=0.01,
+        min_absolute_volume=100,
+        near_expiry_days=10,
+        default_roll_state_if_undecided=scheduled.ASK_FOR_STATE,
+        auto_roll_expired=True,
+    )
+    roll_data = _roll_data(days_until_roll, position)
+    assert scheduled.suggest_roll_state_for_instrument(roll_data, params) == expected

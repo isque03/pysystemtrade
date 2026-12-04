@@ -32,6 +32,7 @@ from sysproduction.reporting.data.rolls import (
     rollingAdjustedAndMultiplePrices,
     AutomaticRollBlocked,
     AutomaticRollTargetUnavailable,
+    EXCLUDED_INSTRUMENTS,
     publish_roll_failures,
 )
 from sysproduction.update_historical_prices import (
@@ -43,14 +44,6 @@ from sysobjects.production.roll_state import roll_adj_state, default_state, no_o
 
 STALE_DAYS_THRESHOLD = 5
 ROLL_ISSUES_COLLECTION = "auto_roll_issues"
-
-# Instruments permanently excluded from auto-roll (discontinued or not traded).
-# Add instrument codes here to suppress retries and issue tracking.
-EXCLUDED_INSTRUMENTS = {
-    "EDOLLAR",     # discontinued (replaced by SOFR/SR3 in 2023)
-    "US2Y_micro",  # not traded — insufficient volume
-}
-
 
 class RollIssueStore:
     """
